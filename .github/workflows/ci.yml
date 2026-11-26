@@ -396,9 +396,6 @@ jobs:
       - name: Audit supported engine consumers
         run: |
           for engine in native triton; do
-            if [[ "$BACKEND" == tensorrt && "$engine" == native ]]; then
-              continue
-            fi
             docker run --rm --gpus all \
               --mount "type=bind,src=$(command -v pixi),dst=/usr/local/bin/pixi,readonly" \
               --mount "type=bind,src=$PWD/target/backend-ci/packages/channel,dst=$PWD/target/backend-ci/packages/channel,readonly" \

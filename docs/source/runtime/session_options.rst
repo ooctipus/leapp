@@ -333,6 +333,34 @@ rebuilding during inference is too slow:
 * Use the same OPT and MAX values for int64 shape inputs. ONNX Runtime applies
   the two in the wrong order.
 
+.. _runtime-native-tensorrt:
+
+TensorRT engine nodes
+---------------------
+
+Bundle nodes with backend ``trt`` run a serialized TensorRT engine (``.plan``
+or ``.engine``) directly with TensorRT, without ONNX Runtime. They use the
+``tensorrt`` backend plugin from the backends directory and require CUDA
+execution. Build each engine with the TensorRT version that the
+runtime loads, on a compatible GPU. ``trt`` nodes accept no
+:ref:`node options <runtime-node-options>`, and CUDA graph replay applies only
+to ONNX nodes.
+
+When the session opens, the runtime checks that the engine's inputs and
+outputs match the node's declared ports by name, direction, dtype and rank, and
+that fixed dimensions agree; a mismatched engine is rejected before it runs.
+During execution:
+
+* Each call uses the first optimization profile that accepts its input shapes
+  and shape-input values, and keeps the current profile while it still fits.
+  Inputs outside every profile fail that call.
+* Shape inputs, integer inputs whose values set other tensors' shapes, are read
+  on the host, so shape inputs of any rank are supported.
+* Outputs whose shape depends on input values, such as ``NonZero`` results, are
+  allocated once TensorRT reports their shape.
+* Each peer from ``new_session()`` has its own execution context and shares the
+  loaded engine.
+
 .. _runtime-cuda-graph-replay:
 
 ONNX CUDA graph replay

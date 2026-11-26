@@ -23,3 +23,22 @@ def native_backend_plugin(name, srcs, deps = [], copts = [], **kwargs):
         linkshared = True,
         **kwargs
     )
+
+def tensorrt_backend_plugin(name, tensorrt, cuda_runtime, **kwargs):
+    """Build the native TensorRT backend against consumer-provided SDK targets.
+
+    Install the result as tensorrt/libleapp_tensorrt_backend.so under the
+    LEAPP_NATIVE_BACKENDS directory.
+
+    Args:
+        name: Shared-library target name, normally libleapp_tensorrt_backend.so.
+        tensorrt: cc_library providing NvInferRuntime.h and libnvinfer.
+        cuda_runtime: cc_library providing cuda_runtime_api.h and libcudart.
+        **kwargs: Additional native_backend_plugin attributes.
+    """
+    native_backend_plugin(
+        name = name,
+        srcs = [Label("//:tensorrt_backend_sources")],
+        deps = [tensorrt, cuda_runtime],
+        **kwargs
+    )

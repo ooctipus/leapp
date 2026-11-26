@@ -113,6 +113,13 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# Native TensorRT backend sources; build with tensorrt_backend_plugin.
+filegroup(
+    name = "tensorrt_backend_sources",
+    srcs = ["src/engines/native/backends/tensorrt/plugin.cc"],
+    visibility = ["//visibility:public"],
+)
+
 cc_library(
     name = "runtime_types",
     hdrs = [
