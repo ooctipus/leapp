@@ -28,6 +28,7 @@ fn exercise_with_options(
     inputs: &HashMap<&str, BorrowedTensor<'_>>,
     options: SessionOptions,
 ) {
+    let options = cuda_provider(options);
     // The external owner outlives both the original session and all peers.
     let owner = HandoffStream::new(0).unwrap();
     let stream = unsafe { CudaStream::from_raw(owner.address() as *mut _) };
@@ -74,21 +75,78 @@ fn exercise_with_options(
     }
 }
 
+/// TensorRT engines cached for the feedback bundle's only node.
+fn cached_engines(directory: &std::path::Path) -> Vec<PathBuf> {
+    fs::read_dir(directory.join("leapp-cache/accumulator/tensorrt"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension() == Some("engine".as_ref()))
+        .collect()
+}
+
 #[test]
 #[ignore = "requires ONNX Runtime TensorRT provider and GPU"]
 fn external_streams_support_onnx_tensorrt() {
-    let bundle = Bundle::open(fixtures().join("feedback.yaml")).unwrap();
+    // The node's own provider replaces the helper's CUDA default; the engine
+    // cache keeps its defaults, in the bundle.
+    let directory = tempfile::tempdir().unwrap();
+    let bundle = write_bundle(&fixture("feedback"), directory.path());
     let input = placed(&[1_f32; 4], &[4], MemoryLocation::Cuda { device_id: 0 }).unwrap();
-    exercise_with_options(
+    let inputs = HashMap::from([("accumulator/observation", input.view())]);
+    let options = SessionOptions {
+        engine: crate::EngineKind::Native,
+        device: ExecutionDevice::Cuda { device_id: 0 },
+        node_options: [(
+            "accumulator".into(),
+            [("execution_provider".into(), "tensorrt".into())].into(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    // The session default reaches the native engine: without the node's own
+    // provider, the CUDA provider runs and no engine cache appears.
+    let cache = directory.path().join("leapp-cache");
+    let mut session = support::open(
         &bundle,
-        &HashMap::from([("accumulator/observation", input.view())]),
         SessionOptions {
-            engine: crate::EngineKind::Native,
-            device: ExecutionDevice::Cuda { device_id: 0 },
-            onnx_tensorrt: [("accumulator".into(), HashMap::new())].into(),
-            ..Default::default()
+            node_options: HashMap::new(),
+            ..options.clone()
         },
-    );
+    )
+    .unwrap();
+    assert_eq!(values(&session.run(&inputs).unwrap())[0].1, [1.; 4]);
+    session.close();
+    assert!(!cache.exists());
+    exercise_with_options(&bundle, &inputs, options.clone());
+    let engines = cached_engines(directory.path());
+    assert!(!engines.is_empty());
+    assert!(cache.join("README.txt").is_file());
+    assert!(cache.join("accumulator/tensorrt/MODEL.txt").is_file());
+    // A stale cached engine fails naming the cache, at load or on the first run.
+    for path in engines {
+        fs::write(path, b"stale").unwrap();
+    }
+    let error = Session::open(&bundle, options.clone())
+        .and_then(|mut session| session.run(&inputs).map(drop))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("leapp-cache"), "{error}");
+    fs::remove_dir_all(&cache).unwrap();
+    if std::env::var("LEAPP_TEST_ENGINE").as_deref() == Ok("triton") {
+        let mut session = Session::open(
+            &bundle,
+            SessionOptions {
+                engine: crate::EngineKind::Triton,
+                node_options: HashMap::new(),
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(values(&session.run(&inputs).unwrap())[0].1, [1.; 4]);
+        session.close();
+        assert!(!cached_engines(directory.path()).is_empty());
+    }
 }
 
 #[test]
@@ -128,18 +186,18 @@ fn legacy_stream_and_rejected_thread_local_stream() {
     };
     let value = placed(&[1_f32; 4], &[4], MemoryLocation::Cuda { device_id: 0 }).unwrap();
     let input = HashMap::from([("accumulator/observation", value.view())]);
-    let mut session = Session::open(&bundle, options.clone()).unwrap();
+    let mut session = support::open(&bundle, options.clone()).unwrap();
     assert_eq!(values(&session.run(&input).unwrap())[0].1, [1.; 4]);
     session.close();
     let options = SessionOptions {
         cuda_streams: HashMap::from([(0, per_thread)]),
         ..options
     };
-    let error = Session::open(&bundle, options.clone()).err().unwrap();
+    let error = support::open(&bundle, options.clone()).err().unwrap();
     assert_eq!(error.code(), ErrorCode::InvalidArgument);
     assert!(error.to_string().contains("cudaStreamPerThread"));
     if std::env::var("LEAPP_TEST_ENGINE").as_deref() == Ok("triton") {
-        let mut session = Session::open(
+        let mut session = support::open(
             &bundle,
             SessionOptions {
                 engine: crate::EngineKind::Triton,

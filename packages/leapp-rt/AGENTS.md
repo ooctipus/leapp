@@ -214,6 +214,46 @@ or exporter packages. ONNX ports match by name. Torch positional arguments follo
 bundle port order. Native PT2 can place graph/weights on the selected device;
 Triton PT2 requires archive devices matching its model instance.
 
+`session/node_options.rs` checks node names and hands each node's options to
+its engine: its `SessionOptions::node_options` entry over the
+`SessionOptions::options` defaults its backend takes. Native backends declare
+their option schema in their `backends.rs` registration, both engines use it,
+and the ONNX schema lives in `backends/onnx.rs`. The registration's `inherits`
+decides which default keys a node takes (ONNX skips `ort.tensorrt.*` for a node
+selecting the CUDA provider); a default key no backend defines is rejected, and
+each backend checks the defaults it defines whatever the bundle contains. Bare
+keys are settings the backend interprets, and `namespace.key` groups options for
+its SDK. Backends without options reject node options and take no defaults; C++
+plugins receive their node's validated options in `LoadContext::options`. `ort.tensorrt.*` reaches both engines without the prefix
+or translation: native uses ORT's provider names (`trt_fp16_enable`), while
+Triton's ONNX Runtime backend accepts its own (`precision_mode`) and rejects
+ORT's `trt_fp16_enable` and `trt_max_workspace_size`.
+
+ONNX nodes on CUDA default to TensorRT in both engines; `execution_provider:
+cuda` selects the CUDA provider alone. `engines::tensorrt_cache_defaults` fills
+the engine cache keys a node leaves unset, which both engines name the same way,
+and prepares the default folder `<bundle dir>/leapp-cache/<node>/tensorrt`,
+shared by both engines; ONNX Runtime puts its and TensorRT's versions in engine
+file names. The folder is visible and documented so users can find and delete
+it; `leapp-cache/README.txt` says it is safe to delete. ONNX Runtime names
+cached engines after the model file name and tensor names, not weights, so
+`MODEL.txt` records a key over the name, size and modification time of the model
+and the files beside it, and a different key clears the folder before TensorRT
+rebuilds. Native backends get the node's folder as
+`LoadContext::cache_directory` and keep each kind of cache in its own folder
+inside it. Tests that don't exercise TensorRT open sessions
+through `support::open` or `support::cuda_provider`, which set the default
+`execution_provider: cuda`; a test that needs TensorRT selects it on the node.
+That keeps their coverage, skips engine builds, and leaves read-only fixture
+folders unwritten.
+
+Options that change the session contract for any backend are typed
+`SessionOptions` fields, not node options. `cuda_graph_replay` requires fixed
+bindings and `run_into` for its nodes, so the engine reads it directly. The
+`replay` flag in a backend's registration admits it, and loading passes the
+selection as an argument (`LoadContext::cuda_graph_replay` for C++ plugins). A
+backend that can't replay a selected node fails loading.
+
 Prebuilt `.plan`/`.engine` TensorRT artifacts are Triton-only and require CUDA,
 a compatible GPU/TensorRT version, and matching port names, shapes, and dtypes.
 The adapter uses optimization profile 0; shape tensors, additional profiles,
@@ -328,6 +368,21 @@ implement its `BackendPlugin` trait; C++ implementations derive from
 The header and module comments describe required methods, registration, ABI,
 ownership, and threading. Use `torch/plugin.cc` and its adjacent executor files
 as the shared TorchScript/NativeRT implementation example.
+
+Keep the two interfaces in parity: every `BackendPlugin` trait method and every
+loader argument, including node options, has a C++ counterpart in
+`BackendPlugin` or `LoadContext`. Change both in the same commit, together with
+`detail/abi.h`, `bridge/ffi.rs`, `bridge.rs`, `cxx/src/adapter.cc`, and the C++
+fixture tests.
+
+Check before bumping `kAbiVersion` and `ABI_VERSION`, which stay equal. Bump
+them only when the current version has been released or deployed, so plugins
+built against it must be rejected. While `leapp-rt` is in development, change
+the layout in place and keep the version: it is absent from `main` and the
+release tags until then (`git ls-tree origin/main packages/leapp-rt` prints
+nothing). If you can't tell whether a version has shipped, ask the maintainer
+instead of bumping. Without a bump, only the loader's `Api` size check rejects
+stale plugins, so rebuild every plugin after a layout change.
 
 #### Build a C++ plugin
 

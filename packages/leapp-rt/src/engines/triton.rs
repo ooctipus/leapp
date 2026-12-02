@@ -31,6 +31,38 @@ impl Default for Options {
     }
 }
 
+/// Triton runs ONNX nodes through ONNX Runtime but configures it only through
+/// TensorRT accelerator parameters, so it accepts a subset of the ONNX options.
+pub(super) fn validate_options(
+    spec: &crate::bundle::schema::NodeSpec,
+    device: crate::ExecutionDevice,
+    parameters: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let backend = spec.parameters.backend.as_str();
+    anyhow::ensure!(backend == "onnx", "{backend} nodes accept no node options");
+    super::native::validate_options(spec, device, parameters)?;
+    reject_cuda_options(parameters)
+}
+
+/// Checks `SessionOptions::options` like node options.
+pub(super) fn validate_defaults(
+    defaults: &std::collections::HashMap<String, String>,
+    device: crate::ExecutionDevice,
+) -> anyhow::Result<()> {
+    super::native::validate_defaults(defaults, device)?;
+    reject_cuda_options(defaults)
+}
+
+fn reject_cuda_options(
+    parameters: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !parameters.keys().any(|key| key.starts_with("ort.cuda.")),
+        "ort.cuda.* requires native execution"
+    );
+    Ok(())
+}
+
 struct TritonEngine {
     // Shutdown must precede removal of the generated repository.
     native: native::Server,
@@ -49,7 +81,8 @@ pub(super) fn open(
     let installation = Options::default();
     let mut pipeline = convert::convert(bundle, options.device, graph)
         .map_err(|e| crate::RuntimeError::new("convert", e))?;
-    convert::configure_tensorrt(&mut pipeline, bundle, &options.onnx_tensorrt);
+    convert::configure_tensorrt(&mut pipeline, bundle, options)
+        .map_err(|e| crate::RuntimeError::new("load", e))?;
     convert::configure_plugins(&mut pipeline, &installation.backend_directory)
         .map_err(|e| crate::RuntimeError::new("load", e))?;
     let repository = convert::repository::ModelRepository::create(&pipeline)?;

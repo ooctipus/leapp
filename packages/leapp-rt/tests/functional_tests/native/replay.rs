@@ -55,30 +55,27 @@ fn replay_test(tensorrt: bool) {
 }
 
 fn exercise_replay(stream: Option<crate::CudaStream>, tensorrt: bool) {
-    // Cover the shared selector and the existing TensorRT-specific option.
-    let shared_selector = !tensorrt || stream.is_some();
     let options = |names: &[&str], replay: bool| SessionOptions {
         device: ExecutionDevice::Cuda { device_id: 0 },
-        onnx_tensorrt: names
+        node_options: names
             .iter()
-            .filter(|_| tensorrt)
-            .map(|name| {
-                (
-                    (*name).into(),
-                    HashMap::from([
-                        (
-                            "trt_cuda_graph_enable".into(),
-                            if replay && !shared_selector { "1" } else { "0" }.into(),
-                        ),
-                        ("trt_builder_optimization_level".into(), "0".into()),
-                    ]),
-                )
+            .map(|&name| {
+                let provider = if tensorrt { "tensorrt" } else { "cuda" };
+                let mut parameters =
+                    HashMap::from([("execution_provider".into(), provider.into())]);
+                if tensorrt {
+                    parameters.insert(
+                        "ort.tensorrt.trt_builder_optimization_level".into(),
+                        "0".into(),
+                    );
+                }
+                (name.to_owned(), parameters)
             })
             .collect(),
         cuda_graph_replay: names
             .iter()
-            .filter(|_| replay && shared_selector)
-            .map(|name| (*name).to_owned())
+            .filter(|_| replay)
+            .map(|&name| name.to_owned())
             .collect(),
         cuda_streams: stream.map(|stream| (0, stream)).into_iter().collect(),
         ..Default::default()
@@ -91,10 +88,10 @@ fn exercise_replay(stream: Option<crate::CudaStream>, tensorrt: bool) {
     if tensorrt {
         let mut unsupported = options(&["preprocess"], true);
         unsupported
-            .onnx_tensorrt
+            .node_options
             .get_mut("preprocess")
             .unwrap()
-            .insert("trt_op_types_to_exclude".into(), "Add".into());
+            .insert("ort.tensorrt.trt_op_types_to_exclude".into(), "Add".into());
         let error = Session::open(&bundle, unsupported).err().unwrap();
         assert!(
             error
@@ -103,6 +100,15 @@ fn exercise_replay(stream: Option<crate::CudaStream>, tensorrt: bool) {
             "{error}"
         );
     }
+    // `ort.cuda.*` reaches ONNX Runtime's CUDA provider, including as TensorRT's fallback.
+    let mut unknown = options(&["preprocess", "policy"], false);
+    unknown
+        .node_options
+        .get_mut("preprocess")
+        .unwrap()
+        .insert("ort.cuda.unknown_cuda_option".into(), "1".into());
+    let error = Session::open(&bundle, unknown).err().unwrap();
+    assert!(error.to_string().contains("unknown_cuda_option"), "{error}");
     let mut normal = Session::open(&bundle, options(&["preprocess", "policy"], false)).unwrap();
     let mut replay = Session::open(&bundle, options(&["preprocess", "policy"], true)).unwrap();
     assert!(normal.new_session().is_ok());

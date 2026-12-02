@@ -4,6 +4,7 @@
 use super::*;
 use crate::ErrorCode;
 use serde_json::json;
+use std::collections::HashMap;
 
 fn plugins() -> Option<PathBuf> {
     let directory = std::env::var_os("LEAPP_NATIVE_TEST_PLUGINS").map(PathBuf::from)?;
@@ -11,7 +12,13 @@ fn plugins() -> Option<PathBuf> {
     Some(directory)
 }
 
-fn load(directory: &std::path::Path, mode: &str, outputs: usize) -> Result<Model> {
+fn load(
+    directory: &std::path::Path,
+    mode: &str,
+    outputs: usize,
+    options: Option<&HashMap<String, String>>,
+    replay: bool,
+) -> Result<Model> {
     let mut spec = serde_json::from_value(json!({
         "inputs": [{"name":"input", "dtype":"float32", "shape":[-1]}],
         "outputs": (0..outputs).map(|i| json!({
@@ -21,9 +28,15 @@ fn load(directory: &std::path::Path, mode: &str, outputs: usize) -> Result<Model
     }))?;
     crate::bundle::shapes::compile_node(&mut spec)?;
     Model::load_library(
-        &spec,
-        MemoryLocation::Cpu,
-        None,
+        &LoadContext {
+            spec: &spec,
+            location: MemoryLocation::Cpu,
+            stream: None,
+            options,
+            replay,
+            // The fixture requires a cache folder; it doesn't create one.
+            cache_directory: std::path::Path::new("/nonexistent/leapp-cache/test"),
+        },
         ffi::Library::open(&directory.join("libleapp_plugin_fixture.so"), "fixture")?,
     )
 }
@@ -31,8 +44,9 @@ fn load(directory: &std::path::Path, mode: &str, outputs: usize) -> Result<Model
 #[test]
 fn cxx_dynamic_offsets_mixed_outputs_and_retained_owners() {
     let Some(directory) = plugins() else { return };
-    let mut model = load(&directory, "dynamic", 2).unwrap();
+    let mut model = load(&directory, "dynamic", 2, None, false).unwrap();
     assert!(model.needs_guard());
+    assert_eq!(model.output_location(1), None);
     assert!(!model.can_prepare());
     let mut source = [99_f32, 2., 3.];
     let shape = [2_i64];
@@ -79,7 +93,17 @@ fn cxx_dynamic_offsets_mixed_outputs_and_retained_owners() {
 #[test]
 fn cxx_prepared_routes_and_peer_state_cross_the_bridge() {
     let Some(directory) = plugins() else { return };
-    let mut model = load(&directory, "prepared", 1).unwrap();
+    // Node options and the replay selection reach the plugin, which reports
+    // output placement back across the ABI for itself and its peers.
+    let options = HashMap::from([("output_location".to_owned(), "pinned".to_owned())]);
+    let configured = load(&directory, "prepared", 1, Some(&options), true).unwrap();
+    for model in [
+        &configured as &dyn BackendPlugin,
+        &*configured.new_session().unwrap(),
+    ] {
+        assert_eq!(model.output_location(0), Some(MemoryLocation::PinnedCpu));
+    }
+    let mut model = load(&directory, "prepared", 1, None, false).unwrap();
     let source = [1_f32, 2.];
     let shape = [2_i64];
     let mut target = [0_f32; 2];
@@ -130,15 +154,34 @@ fn cxx_errors_and_incompatible_libraries_are_rejected() {
         ("4", ErrorCode::Io),
         ("5", ErrorCode::Internal),
     ] {
-        let error = load(&directory, mode, 1).err().unwrap();
+        let error = load(&directory, mode, 1, None, false).err().unwrap();
         assert_eq!(super::super::error("load", error).code(), expected);
     }
+    // Output placement is checked once, when the backend loads.
+    let options = HashMap::from([("output_location".to_owned(), "opencl".to_owned())]);
+    let error = load(&directory, "dynamic", 1, Some(&options), false)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("unsupported DLPack device"),
+        "{error:#}"
+    );
+    // A backend refuses replay it can't provide when it loads.
+    let error = load(&directory, "dynamic", 1, None, true).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("replays only prepared"),
+        "{error:#}"
+    );
+    assert_eq!(
+        super::super::error("load", error).code(),
+        ErrorCode::Unsupported
+    );
     for (mode, expected) in [
         ("throw", ErrorCode::Internal),
         ("partial_error", ErrorCode::Internal),
         ("copy_error", ErrorCode::InvalidArgument),
     ] {
-        let mut model = load(&directory, mode, 1).unwrap();
+        let mut model = load(&directory, mode, 1, None, false).unwrap();
         let mut transfers = crate::engines::native::Transfers::default();
         // SAFETY: the fixture completes or cleans up before these owners drop.
         let error = unsafe {

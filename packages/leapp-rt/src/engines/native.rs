@@ -8,6 +8,7 @@ mod plan;
 mod transfers;
 
 use crate::{
+    bundle::schema::NodeSpec,
     dlpack::{BorrowedTensor, DLDevice, DLTensor, OutputBuffer, SharedTensor},
     engines::{memory::Buffer, Engine},
     session::graph::Graph,
@@ -31,16 +32,52 @@ pub(super) fn open(
     NativeEngine::load(bundle, graph, options).map(|engine| Arc::new(engine) as Arc<dyn Engine>)
 }
 
+/// Checks one node's options with its backend's registration.
+pub(super) fn validate_options(
+    spec: &NodeSpec,
+    device: ExecutionDevice,
+    parameters: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    backends::validate_options(spec, location(device), parameters)
+}
+
+/// Checks `SessionOptions::options` with every registered backend.
+pub(super) fn validate_defaults(
+    defaults: &HashMap<String, String>,
+    device: ExecutionDevice,
+) -> anyhow::Result<()> {
+    backends::validate_defaults(defaults, location(device))
+}
+
+/// One node's options: its `node_options` entry over the `SessionOptions::options`
+/// keys its backend takes.
+pub(super) fn node_options(
+    spec: &NodeSpec,
+    defaults: &HashMap<String, String>,
+    own: Option<&HashMap<String, String>>,
+) -> HashMap<String, String> {
+    backends::node_options(spec, defaults, own)
+}
+
+/// Checks a `SessionOptions::cuda_graph_replay` node with its backend's registration.
+pub(super) fn validate_replay(spec: &NodeSpec, device: ExecutionDevice) -> anyhow::Result<()> {
+    backends::validate_replay(spec, location(device))
+}
+
+fn location(device: ExecutionDevice) -> MemoryLocation {
+    match device {
+        ExecutionDevice::Cpu => MemoryLocation::Cpu,
+        ExecutionDevice::Cuda { device_id } => MemoryLocation::Cuda { device_id },
+    }
+}
+
 impl NativeEngine {
     fn load(
         bundle: &Bundle,
         graph: &Graph<'_>,
         options: &SessionOptions,
     ) -> Result<Self, RuntimeError> {
-        let location = match options.device {
-            ExecutionDevice::Cpu => MemoryLocation::Cpu,
-            ExecutionDevice::Cuda { device_id } => MemoryLocation::Cuda { device_id },
-        };
+        let location = location(options.device);
         // Reject unsupported backends/devices before loading any model or workspace.
         for (name, spec) in &bundle.0.description.models {
             backends::validate(spec, location)
@@ -71,12 +108,14 @@ impl NativeEngine {
             .models
             .iter()
             .map(|(name, spec)| {
+                let node_options = super::node_options(spec, options, name);
                 backends::load(
                     spec,
                     location,
                     compute_stream,
-                    options.onnx_tensorrt.get(name),
+                    (!node_options.is_empty()).then_some(&node_options),
                     options.cuda_graph_replay.contains(name),
+                    &super::node_cache_directory(bundle, name),
                 )
                 .map_err(|e| backends::error("load", e.context(format!("load node {name}"))))
             })
@@ -97,10 +136,7 @@ impl NativeEngine {
         execution_guard: Option<Arc<Mutex<()>>>,
         options: &SessionOptions,
     ) -> Result<Self, RuntimeError> {
-        let location = match options.device {
-            ExecutionDevice::Cpu => MemoryLocation::Cpu,
-            ExecutionDevice::Cuda { device_id } => MemoryLocation::Cuda { device_id },
-        };
+        let location = location(options.device);
         let mut locations = vec![location; plan.slots.len()];
         for call in &plan.calls {
             for (position, &id) in call.outputs.iter().enumerate() {
@@ -174,14 +210,7 @@ impl NativeEngine {
         };
         // Workspace's field order also protects buffers on failed preparation.
         for call in &workspace.plan.calls {
-            let replay = options.cuda_graph_replay.contains(&call.name)
-                || options
-                    .onnx_tensorrt
-                    .get(&call.name)
-                    .map(crate::session::onnx_tensorrt::replay_requested)
-                    .transpose()
-                    .map_err(|e| RuntimeError::new("prepare", e))?
-                    .unwrap_or(false);
+            let replay = options.cuda_graph_replay.contains(&call.name);
             let mut external_inputs = Vec::new();
             let mut forwarded_inputs = Vec::new();
             let mut staged_inputs = Vec::new();

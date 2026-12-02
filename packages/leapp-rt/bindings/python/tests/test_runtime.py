@@ -19,12 +19,20 @@ CUDA = os.environ.get("LEAPP_TEST_CUDA") == "1"
 ENGINE = os.environ.get("LEAPP_TEST_ENGINE", "triton")
 
 
-def open_session(name="feedback", device="cpu", **options):
-    options.setdefault("engine", ENGINE)
-    return lr.Session.open(
-        lr.Bundle.open(FIXTURES / f"{name}.yaml"),
-        lr.SessionOptions(device=device, **options),
-    )
+def cuda_provider(device):
+    """Keep ONNX nodes on CUDA on ONNX Runtime's CUDA provider.
+
+    These tests don't exercise TensorRT, the default on CUDA, so they neither
+    build engines nor write the bundle's engine cache.
+    """
+    return {"execution_provider": "cuda"} if device.startswith("cuda") else {}
+
+
+def open_session(name="feedback", device="cpu", **settings):
+    settings.setdefault("engine", ENGINE)
+    settings.setdefault("options", cuda_provider(device))
+    bundle = lr.Bundle.open(FIXTURES / f"{name}.yaml")
+    return lr.Session.open(bundle, lr.SessionOptions(device=device, **settings))
 
 
 def step(session, value=1):
@@ -122,11 +130,14 @@ def test_caller_output_buffers_and_validation():
         )
 
 
-def test_unknown_engine_is_rejected():
+def test_unknown_engine_and_invalid_options_are_rejected():
     with pytest.raises(
         ValueError, match="unknown engine 'unknown'; expected 'triton' or 'native'"
     ):
         open_session(engine="unknown")
+    # Default options reach the runtime, which checks them before loading.
+    with pytest.raises(lr.RuntimeError, match="options: ONNX options require CUDA"):
+        open_session(options={"execution_provider": "cuda"})
 
 
 def test_default_engine():

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,6 +20,8 @@ namespace native = lrt::native;
 struct Model {
   std::string mode;
   size_t outputs;
+  // Configured by the fixture's node options.
+  std::optional<DLDevice> location;
 };
 
 // One identity fixture exercises both execution paths and boundary failures.
@@ -38,6 +41,10 @@ class Plugin final : public native::BackendPlugin {
   }
 
   bool is_prepared() const noexcept override { return prepared_; }
+
+  std::optional<DLDevice> output_location(size_t) const noexcept override {
+    return model_->location;
+  }
 
   lrt::Status prepare(
       std::span<const native::BorrowedTensor> inputs,
@@ -114,9 +121,28 @@ lrt::Status load(const native::LoadContext& context,
   if (mode.size() == 1 && mode[0] >= '1' && mode[0] <= '5') {
     return {static_cast<lrt::ErrorCode>(mode[0] - '0'), "SDK", "diagnostic"};
   }
-  auto model =
-      std::make_shared<const Model>(Model{mode, context.outputs.size()});
-  *output = std::make_unique<Plugin>(std::move(model));
+  if (!context.cache_directory.ends_with("/leapp-cache/test")) {
+    return {
+        lrt::ErrorCode::kInternal, "load",
+        "unexpected cache directory " + std::string(context.cache_directory)};
+  }
+  // Like a real backend, refuse replay it can't provide.
+  if (context.cuda_graph_replay && mode != "prepared") {
+    return {lrt::ErrorCode::kUnsupported, "load",
+            "fixture replays only prepared models"};
+  }
+  Model model{mode, context.outputs.size(), std::nullopt};
+  for (const auto& option : context.options) {
+    if (option.key == "output_location") {
+      model.location = option.value == "pinned" ? DLDevice{kDLCUDAHost, 0}
+                                                : DLDevice{kDLOpenCL, 0};
+    } else {
+      return {lrt::ErrorCode::kInvalidArgument, "load",
+              "unknown option " + std::string(option.key)};
+    }
+  }
+  *output =
+      std::make_unique<Plugin>(std::make_shared<const Model>(std::move(model)));
   return {};
 }
 
@@ -127,6 +153,7 @@ LEAPP_NATIVE_BACKEND(fixture, fixture::load)
 extern "C" __attribute__((visibility("default")))
 const lrt::native::detail::Header*
 leapp_native_incompatible_v1() noexcept {
-  static const lrt::native::detail::Header header{2, sizeof(header)};
+  static const lrt::native::detail::Header header{
+      lrt::native::detail::kAbiVersion + 1, sizeof(header)};
   return &header;
 }
